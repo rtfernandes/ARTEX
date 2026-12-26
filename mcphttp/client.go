@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -76,11 +77,15 @@ type Client struct {
 	// after initialization, and the offered version already travels in the
 	// initialize body.
 	initialized bool
+	// renewing makes concurrent calls that find the session expired share one
+	// renewal. It is a one-slot lock that a cancelled call can stop waiting for.
+	renewing chan struct{}
 
 	// legacySSE is the pre-2025 MCP SSE transport used by servers such as GSL5.
 	legacySSE    bool
 	messageURL   string
 	streamBody   io.ReadCloser
+	streamCtx    context.Context
 	streamCancel context.CancelFunc
 	streamDone   chan struct{}
 	legacyMu     sync.Mutex
@@ -100,6 +105,18 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 		out[clean] = value
 	}
 	return out, nil
+}
+
+// applyHeaders attaches configured headers to a request. Go's HTTP transport
+// ignores Header["Host"]; the virtual host must be set on Request.Host.
+func applyHeaders(req *http.Request, headers map[string]string) {
+	for key, value := range headers {
+		if strings.EqualFold(key, "Host") {
+			req.Host = value
+			continue
+		}
+		req.Header.Set(key, value)
+	}
 }
 
 // originKey returns the scheme, host and effective port of u, in a form two
@@ -189,6 +206,7 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 		headers:  cleanHeaders,
 		http:     hc,
 		protocol: protocolVersion,
+		renewing: make(chan struct{}, 1),
 	}
 	if err := c.initialize(ctx); err != nil {
 		return nil, err
@@ -210,31 +228,48 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	}
 	hc := &http.Client{CheckRedirect: redirectPolicy(base), Transport: mcpTransport(insecure)} // the SSE stream is intentionally long-lived.
 	streamCtx, cancel := context.WithCancel(context.Background())
+	// Honor ctx during the initial GET /sse + endpoint handshake without
+	// tying the long-lived SSE stream lifetime to the handshake context.
+	stopHandshake := context.AfterFunc(ctx, cancel)
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
+		stopHandshake()
 		cancel()
 		return nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	for k, v := range cleanHeaders {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, cleanHeaders)
 	resp, err := hc.Do(req)
 	if err != nil {
+		stopHandshake()
 		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		defer resp.Body.Close()
+		snippet := readSnippet(resp.Body)
+		resp.Body.Close()
+		stopHandshake()
 		cancel()
-		return nil, fmt.Errorf("mcp sse http %d: %s", resp.StatusCode, readSnippet(resp.Body))
+		return nil, fmt.Errorf("mcp sse http %d: %s", resp.StatusCode, snippet)
 	}
 	reader := bufio.NewReader(resp.Body)
 	endpoint, err := readSSEEndpoint(reader, base)
 	if err != nil {
 		resp.Body.Close()
+		stopHandshake()
 		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
+	}
+	if !stopHandshake() {
+		resp.Body.Close()
+		cancel()
+		return nil, ctx.Err()
 	}
 	c := &Client{
 		server:       server,
@@ -244,6 +279,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		legacySSE:    true,
 		messageURL:   endpoint,
 		streamBody:   resp.Body,
+		streamCtx:    streamCtx,
 		streamCancel: cancel,
 		streamDone:   make(chan struct{}),
 		pending:      make(map[int]chan *rpcResponse),
@@ -437,18 +473,15 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
 			var res struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				IsError bool `json:"isError"`
+				Content []contentBlock `json:"content"`
+				IsError bool           `json:"isError"`
 			}
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var b strings.Builder
+			var b contentWriter
 			for _, blk := range res.Content {
-				b.WriteString(blk.Text)
+				b.add(blk)
 				if b.Len() > mcpMaxRPCBytes {
 					break
 				}
@@ -463,6 +496,36 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 	})
 }
 
+// contentBlock is one block of a tools/call result. An embedded resource, such
+// as a file a server returns, carries its text one level down.
+type contentBlock struct {
+	Text     string `json:"text"`
+	Resource struct {
+		Text string `json:"text"`
+	} `json:"resource"`
+}
+
+// contentWriter joins the blocks of a result. Text blocks are concatenated as
+// they come; a resource is kept on its own lines.
+type contentWriter struct {
+	strings.Builder
+	afterResource bool
+}
+
+func (w *contentWriter) add(blk contentBlock) {
+	for i, s := range []string{blk.Text, blk.Resource.Text} {
+		if s == "" {
+			continue
+		}
+		resource := i == 1
+		if w.Len() > 0 && (resource || w.afterResource) {
+			w.WriteByte('\n')
+		}
+		w.WriteString(s)
+		w.afterResource = resource
+	}
+}
+
 // Call invokes one tool and returns the concatenated text of its content blocks
 // (ScopeSentry answers with a single JSON text block). Unlike the CoreTool wrapper
 // from Tools(), this bypasses the agent permission (AskUser) layer — it is meant
@@ -473,18 +536,15 @@ func (c *Client) Call(ctx context.Context, tool string, args any) (string, error
 		return "", err
 	}
 	var res struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		IsError bool `json:"isError"`
+		Content []contentBlock `json:"content"`
+		IsError bool           `json:"isError"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return "", fmt.Errorf("bad MCP response: %w", err)
 	}
-	var text strings.Builder
+	var text contentWriter
 	for _, blk := range res.Content {
-		text.WriteString(blk.Text)
+		text.add(blk)
 	}
 	if res.IsError {
 		return text.String(), fmt.Errorf("mcp tool %q error: %s", tool, text.String())
@@ -519,9 +579,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	req.Header.Set("Mcp-Session-Id", sid)
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	if resp, err := c.http.Do(req); err == nil {
 		resp.Body.Close()
 	}
@@ -553,20 +611,102 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 	return err
 }
 
-// roundTrip POSTs one JSON-RPC frame. When expectResp is false (a notification) the
-// server replies 202 Accepted with no body. Otherwise the reply is parsed from JSON
-// or from an SSE stream, whichever the server chose.
+// roundTrip sends one JSON-RPC frame. A server that restarted or dropped the
+// session answers 404, and the Streamable HTTP spec then requires a new session:
+// it is opened once and the frame, which the server did not process, is sent again.
 func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
 	if c.legacySSE {
 		return c.legacyRoundTrip(ctx, body, expectResp)
 	}
+	resp, expired, err := c.post(ctx, body, expectResp)
+	if expired == "" || body.Method == "initialize" || body.Method == "notifications/initialized" {
+		return resp, err
+	}
+	if c.http != nil && c.http.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.http.Timeout)
+		defer cancel()
+	}
+	if rerr := c.renewSession(ctx, expired); rerr != nil {
+		return nil, fmt.Errorf("mcp: session expired, renewal failed: %w", rerr)
+	}
+	resp, _, err = c.post(ctx, body, expectResp)
+	return resp, err
+}
+
+// renewSession replaces the expired session, unless another call already did.
+// The handshake runs on a separate Client, so calls in flight never see a
+// half-open session and a failed renewal is tried again by the next call.
+func (c *Client) renewSession(ctx context.Context, expired string) error {
+	select {
+	case c.renewing <- struct{}{}:
+		defer func() { <-c.renewing }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	c.mu.Lock()
+	renewed := c.sessionID != expired
+	c.mu.Unlock()
+	if renewed {
+		return nil
+	}
+	fresh := &Client{server: c.server, url: c.url, headers: c.headers, http: c.http}
+	if err := fresh.initialize(ctx); err != nil {
+		if fresh.sessionID != "" {
+			cleanupTimeout := 5 * time.Second
+			if c.http != nil && c.http.Timeout > 0 && c.http.Timeout < cleanupTimeout {
+				cleanupTimeout = c.http.Timeout
+			}
+			if ctx.Err() != nil {
+				go func() {
+					cctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+					defer cancel()
+					fresh.closeSession(cctx)
+				}()
+			} else {
+				cctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+				defer cancel()
+				fresh.closeSession(cctx)
+			}
+		}
+		return err
+	}
+	c.mu.Lock()
+	c.sessionID, c.protocol = fresh.sessionID, fresh.protocol
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) closeSession(ctx context.Context) {
+	c.mu.Lock()
+	sid := c.sessionID
+	c.mu.Unlock()
+	if sid == "" {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.url, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Mcp-Session-Id", sid)
+	applyHeaders(req, c.headers)
+	if resp, err := c.http.Do(req); err == nil {
+		resp.Body.Close()
+	}
+}
+
+// post POSTs one JSON-RPC frame. When expectResp is false (a notification) the
+// server replies 202 Accepted with no body. Otherwise the reply is parsed from JSON
+// or from an SSE stream, whichever the server chose. expired is the session id the
+// frame carried when the server answered 404 to it, "" otherwise.
+func (c *Client) post(ctx context.Context, body rpcRequest, expectResp bool) (_ *rpcResponse, expired string, _ error) {
 	data, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -577,16 +717,14 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	if initialized && version != "" {
 		req.Header.Set("MCP-Protocol-Version", version)
 	}
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	if sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 
@@ -600,15 +738,20 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("mcp http %d: %s", resp.StatusCode, readSnippet(resp.Body))
+		if resp.StatusCode == http.StatusNotFound {
+			expired = sid
+		}
+		return nil, expired, fmt.Errorf("mcp http %d: %s", resp.StatusCode, readSnippet(resp.Body))
 	}
 	if !expectResp {
-		return nil, nil // notification — no JSON-RPC body to parse
+		return nil, "", nil // notification — no JSON-RPC body to parse
 	}
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		return parseSSE(resp.Body, body.ID)
+	if mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && mediaType == "text/event-stream" {
+		out, err := parseSSE(resp.Body, body.ID)
+		return out, "", err
 	}
-	return decodeRPC(resp.Body)
+	out, err := decodeRPC(resp.Body)
+	return out, "", err
 }
 
 // decodeRPC reads one JSON-RPC response, refusing a body larger than
@@ -636,6 +779,17 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	c.legacyMu.Lock()
 	defer c.legacyMu.Unlock()
 
+	select {
+	case <-c.streamDone:
+		select {
+		case err := <-c.streamErr:
+			return nil, fmt.Errorf("mcp sse stream: %w", err)
+		default:
+			return nil, errors.New("mcp sse stream closed")
+		}
+	default:
+	}
+
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -652,15 +806,19 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 			c.pendingMu.Unlock()
 		}()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.messageURL, bytes.NewReader(data))
+	postCtx, postCancel := context.WithCancel(ctx)
+	defer postCancel()
+	if c.streamCtx != nil {
+		stopPost := context.AfterFunc(c.streamCtx, postCancel)
+		defer stopPost()
+	}
+	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, c.messageURL, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -676,7 +834,24 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	case response := <-responseCh:
 		return response, nil
 	case err := <-c.streamErr:
+		select {
+		case response := <-responseCh:
+			return response, nil
+		default:
+		}
 		return nil, fmt.Errorf("mcp sse stream: %w", err)
+	case <-c.streamDone:
+		select {
+		case response := <-responseCh:
+			return response, nil
+		default:
+		}
+		select {
+		case err := <-c.streamErr:
+			return nil, fmt.Errorf("mcp sse stream: %w", err)
+		default:
+			return nil, errors.New("mcp sse stream closed")
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

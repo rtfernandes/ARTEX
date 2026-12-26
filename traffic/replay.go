@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Replay sends an edited HTTP request through the local recording proxy, so the
@@ -115,7 +117,7 @@ type ReplayResult struct {
 	Headers    []ReplayHeader
 	Raw        string // status line, headers and (possibly truncated) body
 	DurationMS int64
-	Truncated  bool // the body exceeded maxReplayResponse and was cut
+	Truncated  bool // the body exceeded maxReplayResponse, or only its start could be decoded
 	// Recorded reports whether the proxy records this exchange: false for an
 	// https host the proxy tunnels without interception (passthrough).
 	Recorded bool
@@ -151,23 +153,6 @@ func replayInvalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrReplayInvalid, fmt.Sprintf(format, args...))
 }
 
-// validHeaderName reports whether name is an RFC 9110 field name (a token).
-func validHeaderName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // Replay sends req through the recording proxy and returns the response. The
 // proxy's sink records the exchange; Replay never calls record() itself. A host
 // the proxy tunnels without interception (passthrough, see maybePassthrough)
@@ -181,7 +166,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	if method == "" || strings.EqualFold(method, http.MethodConnect) {
 		return ReplayResult{}, replayInvalid("method must be set and cannot be CONNECT")
 	}
-	if !validHeaderName(method) {
+	if !httpguts.ValidHeaderFieldName(method) {
 		return ReplayResult{}, replayInvalid("method %q is not a valid token", method)
 	}
 	target, err := url.Parse(strings.TrimSpace(req.URL))
@@ -221,7 +206,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 	host := ""
 	for _, h := range req.Headers {
 		name := strings.TrimSpace(h.Name)
-		if !validHeaderName(name) {
+		if !httpguts.ValidHeaderFieldName(name) {
 			return ReplayResult{}, replayInvalid("invalid header name %q", h.Name)
 		}
 		if strings.ContainsAny(h.Value, "\r\n\x00") {
@@ -306,6 +291,12 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		for _, v := range resp.Header[k] {
 			res.Headers = append(res.Headers, ReplayHeader{Name: k, Value: v})
 		}
+	}
+	// A replayed Accept-Encoding makes the target compress its answer. Decode it
+	// for display; the headers stay as received.
+	if decoded, complete, ok := decodeBodyFull(resp.Header, bytes.NewReader(data), maxReplayResponse); ok && len(data) > 0 {
+		res.Truncated = !complete
+		data = decoded
 	}
 	if len(data) > maxReplayResponse {
 		data = data[:maxReplayResponse]
